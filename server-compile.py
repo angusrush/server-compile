@@ -39,6 +39,16 @@ SYNC_FILTERS = ["--include=.latexmkrc", "--exclude=.*"]
 SOURCE_PATTERNS = ["*.tex", "*.bib", "*.sty", "*.cls"]
 
 
+def ssh_command():
+    """ssh with one shared connection for every step of a compile (and for
+    compiles in the next few minutes), so there is only one login."""
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.ssh")
+    sockets = os.path.join(base, "server-compile")
+    os.makedirs(sockets, mode=0o700, exist_ok=True)
+    return ["ssh", "-o", "ControlMaster=auto", "-o", f"ControlPath={sockets}/%C",
+            "-o", "ControlPersist=10m"]
+
+
 def run(cmd, what):
     """Run cmd; on failure, report what failed and exit with its exit code."""
     try:
@@ -47,30 +57,30 @@ def run(cmd, what):
         sys.exit(f"{what} failed with exit code {err.returncode}.")
 
 
-def remote_project_dir(server, local_folder):
+def remote_project_dir(ssh, server, local_folder):
     """Create this project's folder on the server; return its absolute path."""
     key = hashlib.sha256(local_folder.encode()).hexdigest()[:16]
     rel = f"{SERVER_CACHE_DIR}/{key}"
     script = f"umask 077 && mkdir -p {shlex.quote(rel)} && cd {shlex.quote(rel)} && pwd -P"
     try:
-        out = subprocess.run(["ssh", server, script], check=True,
+        out = subprocess.run([*ssh, server, script], check=True,
                              stdout=subprocess.PIPE, text=True).stdout
     except subprocess.CalledProcessError as err:
         sys.exit(f"Setting up the folder on {server} failed with exit code {err.returncode}.")
     return rel, out.strip()
 
 
-def sync_forward(local_folder, server, remote_rel):
+def sync_forward(ssh, local_folder, server, remote_rel):
     # --delete so files removed locally don't linger on the server.
-    run(["rsync", "-a", "-h", "--delete", *SYNC_FILTERS, "--info=progress2",
+    run(["rsync", "-e", shlex.join(ssh), "-a", "-h", "--delete", *SYNC_FILTERS, "--info=progress2",
          local_folder + "/", f"{server}:{remote_rel}/"],
         "Syncing to the server")
 
 
-def sync_back(server, remote_rel, local_folder):
+def sync_back(ssh, server, remote_rel, local_folder):
     # --update skips anything that is newer locally, i.e. edited during the compile.
     excludes = [f"--exclude={p}" for p in SOURCE_PATTERNS]
-    run(["rsync", "-a", "-h", "--update", *SYNC_FILTERS, *excludes, "--info=progress2",
+    run(["rsync", "-e", shlex.join(ssh), "-a", "-h", "--update", *SYNC_FILTERS, *excludes, "--info=progress2",
          f"{server}:{remote_rel}/", local_folder + "/"],
         "Syncing back from the server")
 
@@ -128,22 +138,23 @@ def main():
         sys.exit(f"{args.filepath} is not inside --root {args.root}.")
     subfolder = os.path.relpath(folder, root)
 
-    remote_rel, remote_dir = remote_project_dir(server, root)
+    ssh = ssh_command()
+    remote_rel, remote_dir = remote_project_dir(ssh, server, root)
 
     print(f"Syncing {root} to {server}:{remote_dir} ...")
-    sync_forward(root, server, remote_rel)
+    sync_forward(ssh, root, server, remote_rel)
 
     remote_cwd = remote_rel if subfolder == "." else f"{remote_rel}/{subfolder}"
     remote_cmd = (f"cd {shlex.quote(remote_cwd)} && "
                   + shlex.join([*LATEXMK_COMMAND, filename]))
 
     print("\n----- latexmk output begins here -----\n")
-    latexmk = subprocess.run(["ssh", server, remote_cmd])
+    latexmk = subprocess.run([*ssh, server, remote_cmd])
     print("\n------ latexmk output ends here ------\n")
 
     # Sync back even after a failed compile, so the log is here to read.
     print("Syncing back...")
-    sync_back(server, remote_rel, root)
+    sync_back(ssh, server, remote_rel, root)
 
     synctex = os.path.join(folder, stem + ".synctex.gz")
     print(f"Fixing paths in {synctex} ...")
