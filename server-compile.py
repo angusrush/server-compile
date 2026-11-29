@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 #
 # server-compile compiles a latex document on a remote server to avoid frequent
 # compilation on a laptop.
@@ -18,158 +18,142 @@
 # You should have received a copy of the GNU General Public License along with
 # this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import argparse
+import gzip
+import hashlib
 import os
-import argparse as ap
-import subprocess as sp
+import shlex
+import subprocess
 import sys
-import gzip as gz
 
-LATEXMK_COMMAND = "latexmk -pdf -interaction=nonstopmode -synctex=1 -verbose -f"
-SERVER_TARGET_DIR = '/tmp'
+LATEXMK_COMMAND = ["latexmk", "-pdf", "-interaction=nonstopmode", "-synctex=1", "-verbose", "-f"]
 
-# Sync forward loc_filepath to remote_filepath on server servername, minus
-# hidden subfolders.  Basically a wrapper for the command:
-#
-#     rsync -a -h --exclude=".[!.]*" --info=progress2 loc_filepath
-#     servername:remote_filepath
+# Relative to the home folder on the server. Each project gets its own folder.
+SERVER_CACHE_DIR = ".cache/server-compile"
 
-def sync_forward(loc_filepath, remote_filepath, servername):
-    forward_sync = sp.run("rsync -a -h --exclude=\".[!.]*\" --info=progress2 " \
-            + loc_filepath + " " + servername + ":" + remote_filepath, shell=True)
-    
-    assert forward_sync.returncode == 0, "Forward rsync finished with nonzero exit code."
-    return forward_sync.returncode
+# Hidden files and folders (.git, editor swap files) stay local, except the
+# project's latexmk settings.
+SYNC_FILTERS = ["--include=.latexmkrc", "--exclude=.*"]
 
-# Sync back remote_filepath to loc_filepath, minus hidden subfolders and .tex files.
-# Basically a wrapper for the command:
-#
-#     rsync -a -h --exclude="(.[!.]*|*.tex)" --info=progress2
-#     servername:remote_filepath loc_filepath
+# Never copy sources back: they may have been edited during the compile.
+SOURCE_PATTERNS = ["*.tex", "*.bib", "*.sty", "*.cls"]
 
-def sync_back(remote_filepath, loc_filepath, servername):
-    rsync_back = sp.run("rsync -a -h --exclude=\"(.[!.]*|*.tex)\" --info=progress2 " \
-            + servername + ":" + remote_filepath + " " + loc_filepath, shell=True)
 
-    assert rsync_back.returncode == 0, "Rsync back finished with nonzero exit code."
-    return rsync_back.returncode
+def run(cmd, what):
+    """Run cmd; on failure, report what failed and exit with its exit code."""
+    try:
+        return subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as err:
+        sys.exit(f"{what} failed with exit code {err.returncode}.")
 
-# Synctex files break when you move them. This function fixes the synctex file
-# gzfile after copying it to the local folder by replacing all instances of
-# SERVER_TARGET_DIR with current_directory, then making sure all the paths are
-# still valid by getting rid of things like /./ and //
 
-def sanitize_synctex(gzfile, current_directory, target_directory):
-    fin = gz.open(gzfile, "rt")
-    
-    newlines = []
-    for line in fin:
-        newlines.append(os.path.normpath(line.replace(target_directory, current_directory)))
-    
-    fout = gz.open(gzfile, "wt")
-    for line in newlines:
-        fout.write(line)
-    
-    fin.close()
-    fout.close()
+def remote_project_dir(server, local_folder):
+    """Create this project's folder on the server; return its absolute path."""
+    key = hashlib.sha256(local_folder.encode()).hexdigest()[:16]
+    rel = f"{SERVER_CACHE_DIR}/{key}"
+    script = f"umask 077 && mkdir -p {shlex.quote(rel)} && cd {shlex.quote(rel)} && pwd -P"
+    try:
+        out = subprocess.run(["ssh", server, script], check=True,
+                             stdout=subprocess.PIPE, text=True).stdout
+    except subprocess.CalledProcessError as err:
+        sys.exit(f"Setting up the folder on {server} failed with exit code {err.returncode}.")
+    return rel, out.strip()
 
-# We will need a lot of folder information. For example, if __init__() 
-# is called with argument
-#
-#    "/home/angus/latex/notes-public/category_theory/notes.tex"
-#
-# then the following variable assignments should occur.
-#
-# self.folder         = "/home/angus/latex/notes-public/category_theory"
-# self.filename       = "notes.tex"
-# self.stem           = "notes"
-# self.extension      = ".tex"
-# self.bottom_folders = "/home/angus/latex/notes-public"
-# self.top_folder     = "category_theory"
 
-class Filepath_info:
-    def __init__(self, path):
-        self.folder, self.filename = os.path.split(path)
-        self.stem, self.extension = os.path.splitext(self.filename)
-        self.bottom_folders, self.top_folder = os.path.split(self.folder)
+def sync_forward(local_folder, server, remote_rel):
+    # --delete so files removed locally don't linger on the server.
+    run(["rsync", "-a", "-h", "--delete", *SYNC_FILTERS, "--info=progress2",
+         local_folder + "/", f"{server}:{remote_rel}/"],
+        "Syncing to the server")
+
+
+def sync_back(server, remote_rel, local_folder):
+    # --update skips anything that is newer locally, i.e. edited during the compile.
+    excludes = [f"--exclude={p}" for p in SOURCE_PATTERNS]
+    run(["rsync", "-a", "-h", "--update", *SYNC_FILTERS, *excludes, "--info=progress2",
+         f"{server}:{remote_rel}/", local_folder + "/"],
+        "Syncing back from the server")
+
+
+def fix_synctex(gzfile, remote_dir, local_folder):
+    """Point the synctex file's source paths at the local copies instead of the server's."""
+    if not os.path.exists(gzfile):
+        print(f"No {gzfile} found; skipping the synctex fix.")
+        return
+
+    prefix = remote_dir + "/"
+    stat = os.stat(gzfile)
+    with gzip.open(gzfile, "rt") as fin:
+        lines = fin.readlines()
+
+    fixed = []
+    for line in lines:
+        if line.startswith("Input:"):
+            _, tag, path = line.rstrip("\n").split(":", 2)
+            if path.startswith(prefix):
+                path = os.path.normpath(os.path.join(local_folder, path[len(prefix):]))
+                line = f"Input:{tag}:{path}\n"
+        fixed.append(line)
+
+    tmp = gzfile + ".tmp"
+    with gzip.open(tmp, "wt") as fout:
+        fout.writelines(fixed)
+    # Keep the server's timestamp, so the next sync back (--update) still
+    # sees a fresh compile as newer, whatever the two clocks say.
+    os.utime(tmp, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(tmp, gzfile)
+
 
 def main():
-    # Parse command line arguments
-    parser = ap.ArgumentParser(description="Compile file.tex on remote server")
-    parser.add_argument(
-            metavar='file.tex',
-            dest='filepath',
-            type=str,
-            help=".tex file to be compiled")
-    
-    parser.add_argument(
-            dest='servername',
-            type=str,
-            help="Name of server, e.g. angus-server.duckdns.org")
-
-    #parser.add_argument(
-    #        '--server-target-dir',
-    #        dest='target_dir',
-    #        type=str,
-    #        nargs='?',
-    #        help="Path to sync to on server. Defaults to /tmp.")
-    
+    parser = argparse.ArgumentParser(description="Compile file.tex on a remote server")
+    parser.add_argument("filepath", metavar="file.tex", help=".tex file to be compiled")
+    parser.add_argument("server", help="ssh name of the server, e.g. angus-server.duckdns.org")
+    parser.add_argument("--root", metavar="FOLDER",
+                        help="project folder to copy to the server (default: the folder "
+                             "holding file.tex); use when file.tex reads files from above its own folder")
     args = parser.parse_args()
-    if os.path.exists(args.filepath):
-         fp = Filepath_info(os.path.abspath(args.filepath))
-    else:
-        print("That's not a path!")
-        sys.exit(1)
-        
 
-    server = args.servername
+    if not os.path.isfile(args.filepath):
+        sys.exit(f"{args.filepath} is not a file.")
 
-    # Sync fp.folder forward to server:SERVER_TARGET_DIR
-    print("Syncing " + fp.folder + " to " + server + "...")
-    sync_forward(fp.folder, SERVER_TARGET_DIR, server)
+    path = os.path.abspath(args.filepath)
+    folder, filename = os.path.split(path)
+    stem = os.path.splitext(filename)[0]
+    server = args.server
 
-    # Get ready to run command on server
-    latexmk_command = LATEXMK_COMMAND                      \
-                    + " "                                  \
-                    + fp.filename
-    
-    ssh_command     = "ssh "                               \
-                    + server                               \
-                    + " \""                                \
-                    + "cd "                                \
-                    + os.path.join(SERVER_TARGET_DIR, fp.top_folder) \
-                    + " && "                               \
-                    + latexmk_command                      \
-                    + "\""
-    
+    root = os.path.abspath(args.root) if args.root else folder
+    if not os.path.isdir(root):
+        sys.exit(f"--root {args.root} is not a folder.")
+    if os.path.commonpath([root, path]) != root:
+        sys.exit(f"{args.filepath} is not inside --root {args.root}.")
+    subfolder = os.path.relpath(folder, root)
 
-    # run ssh_command
-    print(" ")
-    print("--------------------------------------")
-    print("----- latexmk output begins here -----")
-    print("--------------------------------------")
-    print(" ")
-    latexmk_run = sp.run(ssh_command, shell=True)
-    print(" ")
-    print("--------------------------------------")
-    print("------ latexmk output ends here ------")
-    print("--------------------------------------")
-    print(" ")
-    
-    if latexmk_run.returncode != 0:
-        print("Server-side latexmk run finished with nonzero exit code. \
-                Not syncing back.")
-        sys.exit(1)
-    else:
-        print("latexmk run successful! Syncing back...")
+    remote_rel, remote_dir = remote_project_dir(server, root)
 
-    sync_back(os.path.join(SERVER_TARGET_DIR, fp.top_folder), fp.bottom_folders, server)
+    print(f"Syncing {root} to {server}:{remote_dir} ...")
+    sync_forward(root, server, remote_rel)
 
-    # Fix fp.stem.synctex.gz
-    synctex_gz_file = os.path.join(fp.folder, fp.stem) + ".synctex.gz"
+    remote_cwd = remote_rel if subfolder == "." else f"{remote_rel}/{subfolder}"
+    remote_cmd = (f"cd {shlex.quote(remote_cwd)} && "
+                  + shlex.join([*LATEXMK_COMMAND, filename]))
 
-    print("Fiddling with " + synctex_gz_file + " to make synctex work...")
-    sanitize_synctex(synctex_gz_file, fp.bottom_folders, SERVER_TARGET_DIR)
-    print("Done! Exiting :)")
+    print("\n----- latexmk output begins here -----\n")
+    latexmk = subprocess.run(["ssh", server, remote_cmd])
+    print("\n------ latexmk output ends here ------\n")
+
+    # Sync back even after a failed compile, so the log is here to read.
+    print("Syncing back...")
+    sync_back(server, remote_rel, root)
+
+    synctex = os.path.join(folder, stem + ".synctex.gz")
+    print(f"Fixing paths in {synctex} ...")
+    fix_synctex(synctex, remote_dir, root)
+
+    if latexmk.returncode != 0:
+        log = os.path.join(folder, stem + ".log")
+        sys.exit(f"latexmk on the server failed with exit code {latexmk.returncode}. See {log}.")
+    print("Done!")
+
 
 if __name__ == "__main__":
     main()
